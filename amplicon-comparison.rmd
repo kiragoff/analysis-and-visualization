@@ -1,0 +1,1066 @@
+---
+title: "16S comparative analysis"
+author: "Kira Goff"
+date: "2025-10-15"
+output:
+  word_document: default
+  html_document: default
+editor_options:
+  chunk_output_type: console
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+
+```{r load-libraries}
+library(ggplot2)
+library(phyloseq)
+library(QsRutils)
+library(Biostrings)
+library(tidyverse)
+library(csv)
+library("microViz")
+# library("microbiome");
+library("stringr")
+library("patchwork")
+library("ggtext")
+library("ggraph")
+library("DT")
+library("ape")
+
+# library("corncob")
+```
+
+
+Completely clear the workspace so that no old objects are hanging around to mess with your shiny new ones, and set the working directory.
+```{r clear-and-set}
+rm(list = ls(all = T))
+
+wd <- setwd("/mnt/work-drive/kira/lisa/comparison")
+```
+
+
+#DADA2
+
+##Prep phyloseq
+
+Okay, the first thing to do is to create phyloseq objects for all of our analyses, then combine them. 
+
+Easy thing first: from the DADA2 output.
+```{r prep-rds}
+seqtab.in <- readRDS("Dseqtab.nochim.RDS") # read in your sequence table
+seqtab.in[1:3, 1:3] # check to make sure something is there
+nc <- ncol(seqtab.in) # store the number of columns for indexing
+seqtab.n <- as.data.frame(seqtab.in)
+seqtab.n <- seqtab.n %>% rename_with(~ str_c("ASV", 1:nc)) # remove sequences and replace with ASVs
+colnames(seqtab.n) <- paste(colnames(seqtab.n), "-D", sep = "")
+seqtab.t <- t(seqtab.n)
+colnames(seqtab.t) <- paste(colnames(seqtab.t), "-D", sep = "")
+seqtab.t <- as.matrix(seqtab.t)
+seqtab.t[1:3, 1:3]
+```
+
+Import and format the taxtab.rds file from DADA2. 
+```{r prep-taxtab}
+taxa.in <- readRDS("Dtaxtab.rds") ## Read in your rds file
+taxa.in[1:4, 1:4] # check to make sure it's loaded properly
+
+# reassign ASVs as row names
+taxa.g <- taxa.in[, -1]
+rownames(taxa.g) <- taxa.in[, 1]
+rownames(taxa.g) <- paste(rownames(taxa.g), "-D", sep = "")
+taxa.g <- gsub("_", " ", taxa.g)
+taxa.g <- gsub("Unknown Family", "Incertae Sedis", taxa.g) # in this data, this is the correct move
+taxa.g <- as.matrix(taxa.g)
+taxa.g[1:3, ]
+```
+
+
+
+OPTIONAL, but recommended: build a tree of the organisms in your samples, and add it to the phyloseq object
+
+Extract ASVs and their 16S sequences
+```{#r extract-asvs}
+x <- rownames(seqtab.t)
+x <- as.character(x)
+y <- colnames(seqtab.in)
+
+xname <- "ID"
+yname <- "sequence"
+
+asv <- data.frame(x, y)
+names(asv) <- c(xname, yname)
+colSums(is.na(asv))
+```
+
+Generate fasta file for tree building
+```{#r make-fasta}
+fasta <- character(nrow(asv) * 2)
+fasta[c(TRUE, FALSE)] <- paste0(">", asv$"ID")
+fasta[c(FALSE, TRUE)] <- paste0(asv$"sequence")
+writeLines(fasta, "Dasvseq.fasta")
+```
+
+/home/lisa/muscle/muscle3.8.31_i86linux64 -in Dasvseq.fasta -out Dseqs.afa -maxiters 2
+/home/lisa/fasttree/FastTreeMP -nt Dseqs.afa > Dtree.nwk
+
+Create your phyloseq object
+```{r prep-phylo}
+sdata <- read.csv("dmeta.csv", ## CHANGE THIS to your metadata file
+  row.names = 1, header = TRUE, sep = ",", check.names = TRUE, stringsAsFactors = TRUE
+)
+head(sdata)
+
+# check that sample names match between seqtab and metadata
+d.order <- colnames(seqtab.t) # sample names in order from seqtab
+d.meta.order <- rownames(sdata) # sample names in order from metadata
+only.seqtab <- setdiff(d.order, d.meta.order)
+only.meta <- setdiff(d.meta.order, d.order)
+only.seqtab # sample names only in seqtab
+only.meta # sample names only in metadata table
+
+# reorder metadata table to seqtab
+sdata <- sdata[match(d.order, rownames(sdata)), ]
+```
+
+```{r prep-phylo}
+seqtab <- otu_table(seqtab.t, taxa_are_rows = TRUE)
+taxtab <- tax_table(taxa.g)
+samdata <- sample_data(sdata)
+
+# check that sample names and taxa names match
+names.meta <- (sort(sample_names(samdata)))
+names.seq <- (sort(sample_names(seqtab)))
+all.equal(names.meta, names.seq) # Console output should be TRUE
+
+# if there are differences, unhash this and run it to see what needs fixing
+# the most common problem is that you've gotten a sample name wrong in your metadata table, or you have a dummy sample without metadata
+# oops1 <- setdiff(names.meta, names.seq)
+# oops2 <- setdiff(names.seq, names.meta)
+# oops1
+# oops2
+
+# and so do these
+taxa.seq <- (taxa_names(seqtab))
+taxa.tax <- (taxa_names(taxtab))
+all.equal(taxa.seq, taxa.tax) # Console output should be TRUE
+
+# If there are differences, use setdiff as above, but on the taxa.seq and taxa.tax vectors
+```
+
+
+If everything above matches, generate and save your phyloseq object!
+```{r make-phylo}
+dps <- phyloseq(otu_table(seqtab), tax_table(taxtab), sample_data(samdata))
+dps
+write_rds(dps, "dps.rds")
+```
+
+##Filter data and fix taxonomy
+
+Remove the sequences and samples you don't want
+```{r filter-data}
+# Filter to Archaea and Bacteria, then removed mitochondria and chloroplasts
+dps.clean <- dps %>%
+  subset_taxa(
+    Kingdom == "Bacteria" & # Bacteria
+      Family != "Mitochondria" & # filter out mitochondria
+      Class != "Chloroplast" & # filter out chloroplasts
+      Order != "Chloroplast" |
+      Kingdom == "Archaea" & # Archaea
+        Family != "Mitochondria" & # filter out mitochondria
+        Class != "Chloroplast" & # filter out chloroplasts
+        Order != "Chloroplast"
+  )
+
+
+# Remove samples with less than 10,000 reads (change as needed, but keep above 1000)
+dps.clean <- prune_samples(sample_sums(dps.clean) >= 10000, dps.clean)
+
+# Remove individual samples by name (for example, dummy duplicates for singlet sequences)
+dps.clean <- prune_samples(sample_names(dps)[!grepl("dummy", sample_names(dps))], dps.clean) # sample name contains dummy
+# ps.clean <-prune_samples(sample_names(ps.clean) !="425-dummy-L001" & !="dummy2", ps.clean)
+
+# remove taxa that are no longer present in the data subset
+
+dps.clean <- prune_taxa(taxa_sums(dps.clean) > 0, dps.clean)
+
+write_rds(dps.clean, "dpsclean.rds")
+
+# you can always read the psclean object back in again in the future
+```
+
+
+Read in your tree and attach it to your phyloseq object. If you didn't make a tree, DO NOT run this. 
+```{#r attach-tree}
+# read in your tree
+tree <- read_tree("Dtree.nwk")
+# check to make sure it's loaded (it'll be a mess, don't worry about it now)
+plot(tree)
+# add pseudocount in case of 0-length branches
+tree$edge.length <- tree$edge.length + 0.001
+
+# add tree to phyloseq
+dps <- merge_phyloseq(dps, tree)
+dps <- root_phyloseq_tree(dps)
+```
+
+```{r check-fix-taxonomy}
+tax_fix_interactive(dps.clean)
+```
+
+
+```{r fix-taxonomy}
+dps.fixed <- dps.clean %>%
+  tax_fix(
+    min_length = 1,
+    unknowns = c("Unclassified", "Incertae Sedis"),
+    sep = " ", anon_unique = TRUE,
+    suffix_rank = "classified"
+  )
+#
+# dps.fixed <- dps.clean %>%
+#  tax_fix(
+#   min_length = 1,
+#   unknowns = c("Incertae Sedis"),
+#   sep = " I.S. ", anon_unique = TRUE,
+#   suffix_rank = "classified"
+#  )
+```
+
+
+```{r genus-collapse}
+dg <- tax_transform(dps.fixed, trans = "identity", rank = "Genus")
+write_rds(dg, "dada2-genus-ps.rds")
+```
+
+
+
+
+#QIIME2 
+
+OKAY, let's try this for the QIIME2 data
+
+##Prep phyloseq
+
+I have the sequence data downloaded, just have to do a lookup to make it graph-able
+```{r import-pseudo-rds}
+qseqtab.in <- read.table("Qrds.csv", header = T, sep = ",", check.names = F, row.names = 1) # read in your sequence table
+rownames(qseqtab.in) <- paste(rownames(qseqtab.in), "-Q", sep = "")
+colnames(qseqtab.in) <- paste(colnames(qseqtab.in), "-Q", sep = "")
+qseqtab <- as.matrix(qseqtab.in)
+qseqtab.in[1:3, 1:3] # check to make sure something is there
+```
+
+
+Import and format the taxtab.rds file from DADA2. 
+```{r import-pseudo-taxtab}
+qtaxa.in <- read.csv("Qtxtab.csv", row.names = 1) ## Read in your rds file
+rownames(qtaxa.in) <- paste(rownames(qtaxa.in), "-Q", sep = "")
+qtaxa.in[1:4, ] # check to make sure it's loaded properly
+qtaxa <- as.matrix(qtaxa.in)
+qtaxa[1:4, ]
+```
+
+Create your phyloseq object
+```{r prep-phyloseq}
+qsdata <- read.csv("qmeta.csv", ## CHANGE THIS to your metadata file
+  row.names = 1, header = TRUE, sep = ",", check.names = TRUE, stringsAsFactors = TRUE
+)
+head(sdata)
+
+# check that sample names match between seqtab and metadata
+q.order <- colnames(qseqtab.in) # sample names in order from seqtab
+q.meta.order <- rownames(qsdata) # sample names in order from metadata
+only.seqtab <- setdiff(q.order, q.meta.order)
+only.meta <- setdiff(q.meta.order, q.order)
+only.seqtab # sample names only in seqtab
+only.meta # sample names only in metadata table
+
+# reorder metadata table to seqtab
+qsdata <- qsdata[match(q.order, rownames(qsdata)), ]
+```
+
+```{r prep-phyloseq}
+qseqtab <- otu_table(qseqtab, taxa_are_rows = TRUE)
+qtaxtab <- tax_table(qtaxa)
+qsamdata <- sample_data(qsdata)
+
+# check that sample names and taxa names match
+names.meta <- (sort(sample_names(qsamdata)))
+names.seq <- (sort(sample_names(qseqtab)))
+all.equal(names.meta, names.seq) # Console output should be TRUE
+
+# if there are differences, unhash this and run it to see what needs fixing
+# the most common problem is that you've gotten a sample name wrong in your metadata table, or you have a dummy sample without metadata
+# oops1 <- setdiff(names.meta, names.seq)
+# oops2 <- setdiff(names.seq, names.meta)
+# oops1
+# oops2
+
+# and so do these
+taxa.seq <- (taxa_names(qseqtab))
+taxa.tax <- (taxa_names(qtaxtab))
+all.equal(taxa.seq, taxa.tax) # Console output should be TRUE
+
+# If there are differences, use setdiff as above, but on the taxa.seq and taxa.tax vectors
+```
+
+```{r make-phyloseq make-phylo}
+qps <- phyloseq(otu_table(qseqtab), tax_table(qtaxtab), sample_data(qsamdata))
+qps
+write_rds(qps, "qps.rds")
+```
+
+##Filter data and fix taxonomy
+
+Remove the sequences and samples you don't want
+```{r filter-data}
+# Filter to Archaea and Bacteria, then removed mitochondria and chloroplasts
+qps.clean <- qps %>%
+  subset_taxa(
+    Kingdom == "Bacteria" & # Bacteria
+      Family != "Mitochondria" & # filter out mitochondria
+      Class != "Chloroplast" & # filter out chloroplasts
+      Order != "Chloroplast" |
+      Kingdom == "Archaea" & # Archaea
+        Family != "Mitochondria" & # filter out mitochondria
+        Class != "Chloroplast" & # filter out chloroplasts
+        Order != "Chloroplast"
+  )
+
+
+# Remove samples with less than 10,000 reads (change as needed, but keep above 1000)
+qps.clean <- prune_samples(sample_sums(qps.clean) >= 10000, qps.clean)
+
+# Remove individual samples by name (for example, dummy duplicates for singlet sequences)
+qps.clean <- prune_samples(sample_names(qps)[!grepl("dummy", sample_names(qps))], qps.clean)
+qps.clean <- prune_taxa(taxa_sums(qps.clean) > 0, qps.clean)
+
+write_rds(qps.clean, "qpsclean.rds")
+
+# you can always read the psclean object back in again in the future
+```
+
+
+```{r tax-fix-interactive}
+tax_fix_interactive(qps.clean)
+```
+
+QIIME2 requires some more fixing
+```{r fix-taxa-1}
+qps.fixed <- qps.clean %>%
+  tax_fix(
+    min_length = 1,
+    unknowns = c("unidentified", "Unclassified", "bacterium enrichment", "metagenome", "endosymbiont of", "Unknown Family"),
+    sep = " ", anon_unique = TRUE,
+    suffix_rank = "classified"
+  )
+```
+
+```{r write-qiime2-object}
+qg <- tax_transform(qps.fixed, trans = "identity", rank = "Genus")
+write_rds(qg, "qiime2-genus-ps.rds")
+```
+
+
+Look at read distribution after filtering; this shows us if anything has dropped way off
+```{r read-distribution}
+hist(sample_sums(dps), main = "Sampling Depth", xlab = "reads/sample", ylab = "no. samples", las = 1, breaks = 12)
+hist(sample_sums(dps.clean), main = "Sampling Depth", xlab = "reads/sample", ylab = "no. samples", las = 1, breaks = 12)
+```
+
+```{r list-removed-samples}
+all <- sample_names(qps.clean)
+filtered <- sample_names(qps)
+removed <- unique(filtered[!filtered %in% all])
+removed
+sort(sample_sums(qps))[1:length(removed)] # lists the samples removed for low read count
+# will give wonky results if sample were removed for reasons other than low read counts
+```
+
+
+#BRACKEN
+
+OKAY, let's try this for the Bracken data
+
+##Prep phyloseq
+
+
+```{r import-pseudo-rds}
+bseqtab.in <- read.csv("Brds.csv", header = T, sep = ",", check.names = F, row.names = 1) # read in your sequence table
+rownames(bseqtab.in) <- paste(rownames(bseqtab.in), sep = "")
+colnames(bseqtab.in) <- paste(colnames(bseqtab.in), sep = "")
+bseqtab <- as.matrix(bseqtab.in)
+bseqtab.in[1:3, 1:3] # check to make sure something is there
+```
+
+
+Import and format the taxtab.rds file from DADA2. 
+```{r import-pseudo-taxtab}
+btaxa.in <- read.csv("Btaxtab.rds.csv", row.names = 1) ## Read in your rds file
+rownames(btaxa.in) <- paste(rownames(btaxa.in), sep = "")
+btaxa.in[1:4, ] # check to make sure it's loaded properly
+btaxa <- as.matrix(btaxa.in)
+btaxa[1:4, ]
+```
+
+```{r prep-phylo}
+# import metadata
+bsdata <- read.csv("bmeta.csv", ## CHANGE THIS to your metadata file
+  row.names = 1, header = TRUE, sep = ",", check.names = TRUE, stringsAsFactors = TRUE
+)
+head(bsdata)
+
+# check that sample names match between seqtab and metadata
+b.order <- colnames(bseqtab.in) # sample names in order from seqtab
+b.meta.order <- rownames(bsdata) # sample names in order from metadata
+only.seqtab <- setdiff(b.order, b.meta.order)
+only.meta <- setdiff(b.meta.order, b.order)
+only.seqtab # sample names only in seqtab
+only.meta # sample names only in metadata table
+
+# reorder metadata table to seqtab
+bsdata <- bsdata[match(b.order, rownames(bsdata)), ]
+```
+
+Create your phyloseq object
+```{r prep-phyloseq}
+bseqtab <- otu_table(bseqtab, taxa_are_rows = TRUE)
+btaxtab <- tax_table(btaxa)
+bsamdata <- sample_data(bsdata)
+
+# check that sample names and taxa names match
+names.meta <- (sort(sample_names(bsamdata)))
+names.seq <- (sort(sample_names(bseqtab)))
+all.equal(names.meta, names.seq) # Console output should be TRUE
+
+# if there are differences, unhash this and run it to see what needs fixing
+# the most common problem is that you've gotten a sample name wrong in your metadata table, or you have a dummy sample without metadata
+# oops1 <- setdiff(names.meta, names.seq)
+# oops2 <- setdiff(names.seq, names.meta)
+# oops1
+# oops2
+
+# and so do these
+taxa.seq <- (taxa_names(bseqtab))
+taxa.tax <- (taxa_names(btaxtab))
+all.equal(taxa.seq, taxa.tax) # Console output should be TRUE
+
+# If there are differences, use setdiff as above, but on the taxa.seq and taxa.tax vectors
+```
+
+```{r make-phyloseq make-phylo}
+bps <- phyloseq(otu_table(bseqtab), tax_table(btaxtab), sample_data(bsamdata))
+bps
+write_rds(bps, "bps.rds")
+```
+
+##Filter data and fix taxonomy
+
+Remove the sequences and samples you don't want
+```{r filter-taxa}
+# Filter to Archaea and Bacteria, then removed mitochondria and chloroplasts
+bps.clean <- bps %>%
+  subset_taxa(
+    Kingdom == "Bacteria" & # Bacteria
+      Family != "Mitochondria" & # filter out mitochondria
+      Class != "Chloroplast" & # filter out chloroplasts
+      Order != "Chloroplast" |
+      Kingdom == "Archaea" & # Archaea
+        Family != "Mitochondria" & # filter out mitochondria
+        Class != "Chloroplast" & # filter out chloroplasts
+        Order != "Chloroplast"
+  )
+
+
+# Remove samples with less than 10,000 reads (change as needed, but keep above 1000)
+bps.clean <- prune_samples(sample_sums(bps.clean) >= 10000, bps.clean)
+
+# Remove individual samples by name (for example, dummy duplicates for singlet sequences)
+bps.clean <- prune_samples(sample_names(bps)[!grepl("dummy", sample_names(bps))], bps.clean)
+bps.clean <- prune_taxa(taxa_sums(bps.clean) > 0, bps.clean)
+
+write_rds(bps.clean, "bpsclean.rds")
+
+bps
+bps.clean
+# you can always read the psclean object back in again in the future
+```
+
+
+```{r tax-fix-interactive}
+tax_fix_interactive(bps.clean)
+```
+
+
+```{r fix-taxa-1}
+bps.fixed <- bps.clean %>%
+  tax_fix(
+    min_length = 1,
+    unknowns = c("Unclassified", "Incertae Sedis"),
+    sep = " ", anon_unique = TRUE,
+    suffix_rank = "classified"
+  )
+```
+
+```{r write-bracken-object}
+bg <- tax_transform(bps.fixed, trans = "identity", rank = "Genus")
+
+write_rds(qg, "bracken-genus-ps.rds")
+```
+
+
+Look at read distribution after filtering; this shows us if anything has dropped way off
+```{r read-distribution}
+hist(sample_sums(bps), main = "Sampling Depth", xlab = "reads/sample", ylab = "no. samples", las = 1, breaks = 12)
+hist(sample_sums(bps.clean), main = "Sampling Depth", xlab = "reads/sample", ylab = "no. samples", las = 1, breaks = 12)
+```
+
+```{r list-removed-samples}
+all <- sample_names(bps.clean)
+filtered <- sample_names(bps)
+removed <- unique(filtered[!filtered %in% all])
+removed
+sort(sample_sums(bps))[1:length(removed)] # lists the samples removed for low read count
+# will give wonky results if sample were removed for reasons other than low read counts
+```
+
+
+#COMBINE PHYLOSEQ
+
+```{r merge-phyloseq}
+dqb <- merge_phyloseq(dg, qg, bg)
+dqb.clean <- prune_taxa(taxa_sums(dqb) > 0, dqb)
+dqb
+dqb.clean
+```
+
+#Sample overview
+
+```{r sample-list-per-method}
+b <- sample_names(bps.clean)
+d <- sample_names(dps.clean)
+q <- sample_names(qps.clean)
+```
+
+
+#Subset data
+
+```{r subset-data}
+# Select IN based on a metadata column
+offshore <- dqb.clean %>%
+  subset_samples(set %in% c("offshore")) # keeps all samples who have a value of "1" in column 'subset'
+offshore <- prune_taxa(taxa_sums(offshore) > 0, offshore)
+
+offshore.107 <- offshore %>%
+  subset_samples(company %in% c("C107")) # keeps all samples who have a value of "1" in column 'subset'
+offshore.117 <- prune_taxa(taxa_sums(offshore.107) > 0, offshore.107)
+
+offshore.117 <- offshore %>%
+  subset_samples(company %in% c("C117")) # keeps all samples who have a value of "1" in column 'subset'
+offshore.117 <- prune_taxa(taxa_sums(offshore.117) > 0, offshore.117)
+
+tank <- dqb.clean %>%
+  subset_samples(set %in% c("tank_bottom"))
+tank <- prune_taxa(taxa_sums(tank) > 0, tank)
+
+sludge <- dqb.clean %>%
+  subset_samples(set %in% c("sludge"))
+sludge <- prune_taxa(taxa_sums(sludge) > 0, sludge)
+
+pwater <- dqb.clean %>%
+  subset_samples(set %in% c("prod_water"))
+pwater <- prune_taxa(taxa_sums(pwater) > 0, pwater)
+
+pwater.all <- dqb.clean %>%
+  subset_samples(sample_type %in% c("produced_water"))
+pwater.all <- prune_taxa(taxa_sums(pwater.all) > 0, pwater.all)
+
+freshwater <- dqb.clean %>%
+  subset_samples(sample_type %in% c("fresh_water"))
+freshwater <- prune_taxa(taxa_sums(freshwater) > 0, freshwater)
+
+# OR
+
+# Filter OUT based on a metadata column
+# ps.set1 <- ps.clean %>%
+#  subset_samples(!(Salinity %in% c("n"))) #removes any samples with a value of "n" in column 'Salinity'
+```
+
+#Save directory
+```{r define-save-folder}
+folder <- "dqb"
+dir.create(folder)
+```
+
+
+#PLOT ABUNDANCES
+Now that you have the object you're going to be working with
+it's a good idea to graph out how many reads are present in the samples.
+It will help guide downstream interpretation. 
+
+
+```{r bar-chart-absolute-abundances}
+sublist <- list(
+  offshore.107 = offshore.107,
+  offshore.117 = offshore.117,
+  tank = tank,
+  sludge = sludge,
+  pwater = pwater,
+  pwater.all = pwater.all,
+  freshwater = freshwater
+)
+for (i in seq(sublist)) {
+  # define variables
+  sub.sub <- sublist[[i]] # data subset to plot
+  sub.set <- as.character(names(sublist[i])) # name of subset, for plotting and saving
+
+  # definte chart variables
+  title <- sprintf("Number of reads: %s", sub.set) # title of chart
+  save <- sprintf("absolute-reads-%s.png", sub.set) # name of plot
+
+  p <- plot_bar(sub.sub,
+    x = "classifier", # how bars are defined, will stack if multiple samples fit within the facet
+    fill = "Kingdom" # classification level for for colour coding
+  )
+
+  print(p +
+    facet_wrap(
+      ~name, # metadata used to split graphs, remove if wanted
+    ) +
+    # guides(fill=FALSE) +
+    labs(title = title))
+
+  ggsave(path = folder, save)
+}
+```
+
+
+#Alpha Diversity 
+
+Obviously, we wouldn't normally filter data sets before alpha diversity measures
+But here I'm looking at the effect of different programs
+
+##loop graphs by dataset
+
+```{r alpha-diversity-boxplots-by-RA-cutoff}
+# cutoff thresholds
+
+numlist <- list(5, 3, 2, 1, 0.1, 0.01, 0)
+sub.sub <- sludge # name of sample subset
+sub.set <- "Sludge" # name for title and saving
+
+# graphing loop
+for (i in seq(numlist)) {
+  per <- numlist[[i]] # percent relative abundance to filter at (pulls from list)
+  title <- sprintf("%s: >%1g%% relative abundance", sub.set, per) # title of chart
+  caption <- sprintf("Genera were removed if they did not have a maximum relative abundance of at least %1g%% in at least one sample.", per)
+  save <- sprintf("test-alpha-%s-%gpercent-filt-box.png", sub.set, per) # name of plot
+
+  # Transform counts to a proportional matrix
+  comp <- sub.sub %>%
+    tax_transform(trans = "compositional")
+
+  # filter out taxa that that have a maximum relative abundance of less than per (above)
+  filt <- filter_taxa(comp, function(x) max(x) >= per / 100, TRUE)
+  kptaxa <- taxa_names(filt)
+  alltaxa <- taxa_names(sub.sub)
+  myTaxa <- alltaxa[alltaxa %in% kptaxa]
+  # prune it from the original data for alpha diversity
+  filtered <- prune_taxa(myTaxa, sub.sub)
+
+  p <- plot_richness(
+    filtered,
+    measures = c("Shannon", "InvSimpson", "Chao1"), # alpha diversity indices
+    x = "company", # metadata column used to aggregate x-axis on each plot
+    #  color = "classifier", # metadata column used for colour coding points
+    shape = "classifier" # metadata column used to define the shape of points
+  )
+
+  print(p +
+    geom_point(
+      size = 5, # Marker size
+      alpha = 0.5
+    ) + # Marker transparency, from 1 (completely opaque) to 0 (completely transparent)
+    labs(
+      title = title,
+      caption = caption
+    ))
+  ggsave(path = folder, save)
+}
+
+# Add other ggplot2 options as desired
+```
+
+
+```{r alpha-diversity-boxplots-by-RA-cutoff}
+# cutoff thresholds
+
+numlist <- list(5, 3, 2, 1, 0.1, 0.01, 0)
+sub.sub <- sludge # name of sample subset
+sub.set <- "Sludge" # name for title and saving
+
+# graphing loop
+for (i in seq(numlist)) {
+  per <- numlist[[i]] # percent relative abundance to filter at (pulls from list)
+
+  title <- sprintf("%s: >%1g%% relative abundance", sub.set, per) # title of chart
+  caption <- sprintf("Genera were removed if they did not have a maximum relative abundance of at least %1g%% in at least one sample.", per)
+  save <- sprintf("test-alpha-%s-%gpercent-filt-box.png", sub.set, per) # name of plot
+
+  # Transform counts to a proportional matrix
+  comp <- sub.sub %>%
+    tax_transform(trans = "compositional")
+
+  # filter out taxa that that have a maximum relative abundance of less than per (above)
+  filt <- filter_taxa(comp, function(x) max(x) >= per / 100, TRUE)
+  kptaxa <- taxa_names(filt)
+  alltaxa <- taxa_names(sub.sub)
+  myTaxa <- alltaxa[alltaxa %in% kptaxa]
+  # prune it from the original data for alpha diversity
+  filtered <- prune_taxa(myTaxa, sub.sub)
+
+  p <- plot_richness(
+    filtered,
+    measures = c("Shannon", "InvSimpson", "Chao1"), # alpha diversity indices
+    x = "company", # metadata column used to aggregate x-axis on each plot
+    #  color = "classifier", # metadata column used for colour coding points
+    shape = "classifier" # metadata column used to define the shape of points
+  )
+
+  print(p +
+    #        geom_violin((aes(fill=classifier))) + #violin plot, OR
+    geom_boxplot((aes(fill = classifier))) + # box plot
+
+    labs(
+      title = title,
+      caption = caption
+    ))
+
+  # ggsave(path=folder, save)
+}
+
+# Add other ggplot2 options as desired
+```
+
+
+```{r alpha-diversity-plots-by-subset-and-RA-cutoff}
+# define your datasets and RA cutoffs
+
+sublist <- list(
+  offshore.107 = offshore.107,
+  offshore.117 = offshore.117,
+  tank = tank,
+  sludge = sludge,
+  pwater = pwater,
+  pwater.all = pwater.all,
+  freshwater = freshwater
+) # sample subsets to graph
+numlist <- list(5, 3, 2, 1, 0.1, 0.01, 0) # filtering thresholds for %relative abundance
+
+# generates the defined plot for each data subset at each relative abundance threshold
+for (i in seq(sublist)) {
+  for (j in seq(numlist)) {
+    # define variables
+    sub.sub <- sublist[[i]] # data subset to plot
+    sub.set <- as.character(names(sublist[i])) # name of subset, for plotting and saving
+    per <- numlist[[j]] # percent relative abundance to filter at
+
+    # define chart variables
+    title <- sprintf("Alpha diversity, %s: >%1g%% relative abundance", sub.set, per) # title of chart
+    caption <- sprintf("Genera were removed if they did not have a maximum relative abundance of at least %1g%% in at least one sample.", per)
+    save <- sprintf("alpha-%s-%gpercent-filt.png", sub.set, per) # name of plot
+
+    # Transform your counts to a proportional matrix
+    comp <- sub.sub %>%
+      tax_transform(trans = "compositional")
+    # filter out taxa that that have a maximum relative abundance of less than per (above)
+    filt <- filter_taxa(comp, function(x) max(x) >= per / 100, TRUE)
+    kptaxa <- taxa_names(filt)
+    alltaxa <- taxa_names(sub.sub)
+    myTaxa <- alltaxa[alltaxa %in% kptaxa]
+    filtered <- prune_taxa(myTaxa, sub.sub) # filter absolute counts based on RA
+
+    p <- plot_richness(
+      filtered, # data set
+      measures = c("Shannon", "InvSimpson", "Chao1"), # alpha diversity indices you want to use
+      x = "pH.group", # metadata column used to aggregate x-axis on each plot
+      color = "name", # metadata column used for colour coding points
+      shape = "classifier" # metadata column used to define the shape of points
+    )
+
+    print(p + geom_point(
+      size = 5, # Marker size
+      alpha = 0.5
+    ) + # Marker transparency, from 1 (completely opaque) to 0 (completely transparent)
+      labs(
+        title = title,
+        caption = caption
+      ))
+
+    ggsave(path = folder, save)
+  }
+}
+
+
+# You can add other ggplot2 options here as desired
+```
+
+
+BETA DIVERSITY
+
+Beta diversity measures often requiring filtering of extremely low abundance taxa and almost always benefit from data transformations.
+
+When working with presence/absense measures like Jaccard distance, you MUST remove ultra low abundance taxa.
+
+Let's look at the variation in sampling depth for this data subset.
+
+```{r ord-explore-visualization-example}
+ord_explore(offshore)
+```
+
+
+
+```{r PCA-clr-looped}
+sublist <- list(
+  offshore.107 = offshore.107 # ,
+  # offshore.117 = offshore.117,
+  # tank = tank,
+  # sludge = sludge,
+  # pwater = pwater,
+  # pwater.all = pwater.all,
+  # freshwater = freshwater
+) # sample subsets to graph
+numlist <- list(5, 1, 0) # filtering thresholds for %relative abundance
+pointcolour <- "salinity.group"
+pointshape <- "temp.group"
+
+
+# generates the defined plot for each data subset at each relative abundance threshold
+for (i in seq(sublist)) {
+  for (j in seq(numlist)) {
+    # define variables
+    sub.sub <- sublist[[i]] # data subset to plot
+    sub.set <- as.character(names(sublist[i])) # name of subset, for plotting and saving
+    per <- numlist[[j]] # percent relative abundance to filter at
+    save <- sprintf("%s-PCA-CLR-.%gpercent.png", sub.set, per)
+    title <- sprintf("PCA, %s: CLR transformation of genera above >%1g%% relative abundance", sub.set, per)
+    # Transform counts to a proportional matrix
+    comp <- sub.sub %>%
+      tax_transform(trans = "compositional")
+    # filter out taxa that that have a maximum relative abundance of less than per (above)
+    filt <- filter_taxa(comp, function(x) max(x) >= per / 100, TRUE)
+    kptaxa <- taxa_names(filt)
+    alltaxa <- taxa_names(sub.sub)
+    myTaxa <- alltaxa[alltaxa %in% kptaxa]
+    # prune it from the original data for alpha diversity
+    filtered <- prune_taxa(myTaxa, sub.sub)
+
+    # clr transformation of filtered data
+    filtered <- filtered %>%
+      tax_transform(
+        trans = "clr", # clr, compositional (%), binary (+/-), identity (no transformation)
+        rank = "Genus" # Taxonomic levels for data collapse. "unique" for ASV. "Genus" for genus, etc.
+      ) %>%
+      # no distances are needed for PCA: so skip dist_calc and go straight to ord_calc
+      ord_calc(method = "PCA")
+
+    # plot pca
+    pca.plot <- filtered %>%
+      ord_plot(
+        axes = c(1, 2), # which principal components to plot. 1,2 will explain the most variance.
+        colour = pointcolour, # metadata column for colour coding
+        shape = pointshape, # metadata column to define shapes
+        size = 3,
+        plot_taxa = 1:8, # how many taxa to plot, see below for other options
+        tax_vec_length = NA, # how long the taxa loading lines are; >0 or NA for autoscaling
+        tax_lab_style = tax_lab_style(
+          type = "text", # use "label" (box with background), "text", or "richtext"
+          max_angle = 0, # text angle to match arrow direction; set max 90 or use 0 if labels overlap
+          perpendicular = FALSE, # if TRUE, puts text/labels perpendicular to vector
+          aspect_ratio = 1,
+          justify = "auto", # "center", "side" or "auto" for lining up text and arrows
+          size = 3, # size of labeling text (takes decimals)
+          alpha = 0.75, # label opacity (0=transparent, 1=opaque)
+          fontface = "italic", # options: plain, bold, italic, bold,italic
+          check_overlap = FALSE, # if type = "text" this prevents taxa names from overlapping, may eat a labels
+          label.r = unit(0, "mm") # square corners of labels - see ?geom_label
+        )
+      ) +
+      ## Additional options! Do not use all of them together
+      # scale_color_paletteer_d("PNWColors::Shuksan2") + #Gallery link below to thousands of colorschemes
+      stat_chull(
+        ggplot2::aes(colour = classifier)
+      ) +
+      ## Draw ellipses
+      #   stat_ellipse(aes(linetype = classifier, colour = classifier), linewidth = 0.3) +
+
+      guides(fill = guide_legend(ncol = 2)) + # how many columns or rows to make your legend(s)
+      theme(
+        legend.position = "bottom", # where legends go
+        legend.box = "vertical"
+      ) + # how multiple legents are stacked
+      labs(title = title)
+
+
+    print(pca.plot)
+
+    ggsave(path = folder, save)
+  }
+}
+```
+
+
+
+```{r clr-psX-object}
+# Transform counts to a proportional matrix
+comp <- pwater %>%
+  tax_transform(trans = "compositional")
+
+# filter out taxa that that have a maximum relative abundance of less than per (above)
+filt <- filter_taxa(comp, function(x) max(x) >= per / 100, TRUE)
+kptaxa <- taxa_names(filt)
+alltaxa <- taxa_names(sub.sub)
+myTaxa <- alltaxa[alltaxa %in% kptaxa]
+# prune it from the original data for alpha diversity
+filtered <- prune_taxa(myTaxa, sub.sub)
+
+pwater.X <- filtered %>%
+  # Filtering
+  tax_filter(
+    min_sample_abundance = rthresh, # taxa must make up least 0.01% of reads in at least one sample
+    tax_level = "Genus" # collapses to the Genus before filtering, but returns results at the original level
+  ) %>%
+  # Transformation
+  tax_transform(
+    trans = "clr", # data transformation. clr, compositional (%), binary (+/-), identity (no trasnformation)
+    rank = "Genus" # Taxanomic levels for data collapse. "unique" for ASV. "Genus" for genus, etc.
+  ) %>%
+  # no distances are needed for PCA: so skip dist_calc and go straight to ord_calc
+  ord_calc(method = "PCA")
+
+pwater.X
+```
+
+
+```{r pca-individual-clr}
+PCA_plot <- pwater.X %>%
+  ord_plot(
+    axes = c(1, 2), # which principal components to plot. 1,2 will explain the most variance.
+    colour = "salinity.group", # metadata column for colour coding
+    shape = "company", # metadata column to define shapes
+    size = 3,
+    plot_taxa = 1:8, # how many taxa to plot, see below for other options
+    tax_vec_length = 2, # how long the taxa loading lines are; >0 or NA for autoscaling
+    tax_lab_style = tax_lab_style(
+      type = "text", # use "label" (box with background), "text", or "richtext"
+      max_angle = 0, # max text angle to match arrow direction; set max 90 or use 0 if labels overlap
+      perpendicular = FALSE, # if TRUE, puts text/labels perpendicular to vector rather than parallel
+      aspect_ratio = 1,
+      justify = "auto", # "center", "side" or "auto" for lining up text and arrows
+      size = 3, # size of labeling text (takes decimals)
+      alpha = 0.75, # label opacity (0=transparent, 1=opaque)
+      fontface = "italic", # options: plain, bold, italic, bold,italic
+      check_overlap = FALSE, # if type = "text" this prevents taxa names from overlapping, may eat a labels
+      label.r = unit(0, "mm") # square corners of labels - see ?geom_label
+    )
+  ) +
+  ## Additional options! Do not use all of them together
+  # scale_color_paletteer_d("PNWColors::Shuksan2") + #Gallery link below to thousands of colorschemes
+  # labs(title = "F-data", caption = NULL) + # add a title and/or remove the caption
+  # theme(legend.position = "bottom", legend.background = element_rect()) # move legend to the bottom and box it in
+  stat_chull(
+    ggplot2::aes(colour = classifier)
+  ) +
+  ## Draw polygons
+  #   stat_chull(mapping = aes(colour = "classifier", linetype = Sal.Temp),
+  # variable you want to use to draw lines, usual same as colour= above
+  #    linewidth = 0.5, alpha = 0.5, show.legend = FALSE) +
+
+  ## Draw ellipses
+  #   stat_ellipse(aes(linetype = classifier, colour = classifier), linewidth = 0.3) +
+
+  guides(fill = guide_legend(ncol = 2)) + # how many columns (ncol) or rows (nrow) to make your legend(s)
+  theme(
+    legend.position = "bottom", # where legends go
+    legend.box = "vertical"
+  ) + # how multiple legents are stacked
+  labs(title = "pwater, CLR, genus, >0.01% of smallest sample")
+
+
+PCA_plot
+
+ggsave(path = folder, "PCA-pwater-genus-0.01perfilt-clr-loadings.png")
+```
+
+#HEATMAPS
+
+Heatmaps are good at showing what's going on with a relatively large (but not HUGE) number of taxa and samples.
+
+Try playing around with method and distance - they dramatically change how well a heat map displays data.
+```{r heatmap-above-x-percent}
+options(scipen = 999) # prevents scientific notation in the legend
+# transform data to relative abundance
+prop <- pwater %>%
+  tax_transform(trans = "compositional")
+
+# filter out taxa that that have a maximum relative abundance of less than 1% (0.01) in any sample
+psF <- filter_taxa(prop, function(x) max(x) < 0.05, TRUE) # change number as needed
+rmtaxa <- taxa_names(psF)
+alltaxa <- taxa_names(prop)
+myTaxa <- alltaxa[!alltaxa %in% rmtaxa]
+ps1.Xper <- prune_taxa(myTaxa, prop)
+
+plot_heatmap(ps1.Xper,
+  method = "NMDS", # DCA, CCA, RDA, DPCoA, NMDS, MDS, or PCoA. Most important display option
+  distance = "bray", # bray, jsd, dpcoa, unifrac. if jaccard, also add binary=true
+  sample.label = "classifier", # metadata column to use to label samples
+  taxa.label = "Genus", # taxonomic level to name samples
+  low = "#01014a", # colour for lowest value
+  high = "#CCFF66", # colour for highest value
+  na.value = "black" # colour for null values/taxa absent from a sample
+) +
+  labs(title = "Heatmap for process water samples (location), >5% relative abundance")
+
+ggsave(path = folder, "pwater-heatmap-5percent.png")
+```
+
+#Bar graphs
+
+```{r bargraph-above-x-percent}
+# ps1.genus <- tax_glom(ps.set1, taxrank = "Genus") # collapse to genera
+# ps1.genus <- prune_taxa(taxa_sums(ps1.genus) > 0, ps1.genus)
+ps1.prop <- sludge %>%
+  tax_transform(trans = "compositional")
+
+# filter out taxa that that have a maximum relative abundance of less than 5% (0.05)
+psF <- filter_taxa(ps1.prop, function(x) max(x) < 0.05, TRUE) # desired relative abundance limit
+rmtaxa <- taxa_names(psF)
+alltaxa <- taxa_names(ps1.prop)
+myTaxa <- alltaxa[!alltaxa %in% rmtaxa]
+ps1.Xper <- prune_taxa(myTaxa, ps1.prop)
+
+plot_bar(ps1.Xper,
+  x = "name", # how bars are defined, will stack if multiple samples fit the variable
+  fill = "Family" # classification level for for colour coding
+) +
+  facet_wrap(~classifier, # metadata used to split graphs: comment this section out if you'd like a single bar chart
+    scales = "fixed", # fixed, free, free_x, free_y
+    #   ncol=1,
+    # dir="v"
+  ) +
+  scale_fill_paletteer_d("Polychrome::palette36") + # use Paletteer to choose colour schemes
+  # add other ggplot2 options as desired
+  guides(fill = guide_legend(ncol = 2)) + # how many columns (or rows) to make your legend(s)
+  labs(title = "Sludge, >5% relative abundance", caption = "Genus that make up less than 5% relative abunce were removed. Colour coding at the family level.")
+# #scale_color_paletteer_d("LaCroixColoR::paired") + # Use Paletteer to choose colour scheme
+# theme(
+#   legend.position = "bottom", # where to place the legend(s)
+#   legend.box = "vertical"
+# ) # how to stack multiple legends
+
+ggsave(path = folder, "sludge-bars-5percent.png")
+```
