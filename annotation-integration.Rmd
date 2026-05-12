@@ -1,0 +1,197 @@
+---
+title: "Annotation Integration: Bakta & EGGNOG"
+author: "Kira Goff"
+date: "2026-04-14"
+output: github_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+library(dplyr)
+library(stringr)
+library(purrr)
+library(tidyr)
+library(readr)
+library(ggplot2)
+```
+
+This script is designed to combine and deduplicate annotations from Bakta and EGGNOG-mapper. 
+Each reference database will have its own column, and optional functional definitions will be added.
+
+```{r import-and-standardize}
+# Import annotations
+df <- read_tsv("/your/path/peri.polished-x.tsv", show_col_types = FALSE)
+egg_anno <- read_tsv("/your/path/output.tsv", show_col_types = FALSE)
+operons <- read_csv("/your/path/operons.csv", show_col_types = FALSE)
+
+# Standardize missing data placeholders
+na_fix <- function(x) {
+  x <- str_trim(x)
+  x[x %in% c("-", "")] <- NA
+  return(x)
+}
+```
+
+```{r expansion-and-fix-function}
+process_ids <- function(cell) {
+  if (is.na(cell) || cell == "") {
+    return(tibble(
+      COG_bak = NA_character_, COG_cat_bak = NA_character_, KEGG_bak = NA_character_,
+      RefSeq_bak = NA_character_, UniRef100_bak = NA_character_, UniRef90_bak = NA_character_,
+      UniRef50_bak = NA_character_, GO_bak = NA_character_, SO_bak = NA_character_,
+      EC_bak = NA_character_, Other_bak = NA_character_
+    ))
+  }
+  values <- str_split(cell, ",")[[1]] %>% str_trim()
+  get_val <- function(pattern, prefix = "") {
+    res <- values[str_detect(values, pattern)]
+    if (prefix != "") res <- str_remove(res, prefix)
+    if (length(res) == 0) {
+      return(NA_character_)
+    }
+    paste(res, collapse = ",")
+  }
+  tibble(
+    COG_bak = get_val("^COG:COG", "COG:"),
+    COG_cat_bak = get_val("^COG:(?!COG)", "COG:"),
+    KEGG_bak = get_val("^KEGG:", "KEGG:"),
+    RefSeq_bak = get_val("^RefSeq:", "RefSeq:"),
+    UniRef100_bak = get_val("^UniRef:UniRef100", "UniRef:"),
+    UniRef90_bak = get_val("^UniRef:UniRef90", "UniRef:"),
+    UniRef50_bak = get_val("^UniRef:UniRef50", "UniRef:"),
+    GO_bak = get_val("^GO:"),
+    SO_bak = get_val("^SO:"),
+    EC_bak = get_val("^EC:", "EC:"),
+    Other_bak = get_val("^(?!(COG:|KEGG:|RefSeq:|UniRef:|GO:|SO:|EC:))")
+  )
+}
+```
+
+```{r fix-structure}
+bakta_anno <- df %>%
+  mutate(parsed = map(DbXrefs, process_ids)) %>%
+  unnest_wider(parsed) %>%
+  mutate(across(where(is.character), na_fix))
+
+egg_anno <- egg_anno %>% mutate(across(where(is.character), na_fix))
+```
+
+
+```{r combine-and-dedup-fns}
+concat_slash <- function(a, b) {
+  vals <- na.omit(unique(c(a, b)))
+  if (length(vals) == 0) {
+    return(NA_character_)
+  }
+  paste(vals, collapse = "/")
+}
+
+dedup_comma <- function(a, b) {
+  vals <- c(a, b) %>%
+    str_split(",\\s*") %>%
+    flatten_chr() %>%
+    na.omit() %>%
+    unique() %>%
+    .[. != ""]
+  if (length(vals) == 0) {
+    return(NA_character_)
+  }
+  paste(vals, collapse = ", ")
+}
+```
+
+```{r merge-annotations}
+df_merged <- bakta_anno %>%
+  left_join(egg_anno, by = "locus_tag") %>%
+  mutate(
+    Gene        = map2_chr(Gene, Gene_egg, concat_slash),
+    Product     = map2_chr(Product, Product_egg, concat_slash),
+    COG_cat_bak = map2_chr(COG_cat_bak, COG_cat_egg, dedup_comma),
+    COG_bak     = map2_chr(COG_bak, COG_egg, dedup_comma),
+    KEGG_bak    = map2_chr(KEGG_bak, KEGG_egg, dedup_comma),
+    GO_bak      = map2_chr(GO_bak, GO_egg, dedup_comma),
+    Strand      = coalesce(Strand, "-")
+  )
+```
+
+
+```{r define-dictionaries}
+load_dict <- function(path) {
+  read_tsv(path, show_col_types = FALSE) %>%
+    mutate(across(everything(), as.character))
+}
+
+cogCodes <- load_dict("/your/path/cog_codes.tsv")
+cogDef <- load_dict("/your/path/cog-def.tsv")
+kModDef <- load_dict("/your/path/kegg-modules.tsv")
+kPathDef <- load_dict("/your/path/kegg-pathwaymaps.tsv")
+kRxnDef <- load_dict("/your/path/kegg-reactions.tsv")
+koDef <- load_dict("/your/path/KO-definitions.tsv")
+
+lookup_def <- function(ids, dict, key_col, def_col) {
+  if (is.na(ids)) {
+    return(NA_character_)
+  }
+  id_vec <- str_split(ids, ",\\s*")[[1]]
+  matches <- dict[[def_col]][match(id_vec, dict[[key_col]])] %>%
+    na.omit() %>%
+    unique()
+  if (length(matches) == 0) {
+    return(NA_character_)
+  }
+  paste(matches, collapse = " | ")
+}
+```
+
+```{r add-definitions}
+df_final <- df_merged %>%
+  mutate(
+    KO_def           = map_chr(KEGG_bak, ~ lookup_def(.x, koDef, "KO", "kDefinition")),
+    kGene            = map_chr(KEGG_bak, ~ lookup_def(.x, koDef, "KO", "kGene")),
+    COG_def          = map_chr(COG_bak, ~ lookup_def(.x, cogDef, "COG", "cDef")),
+    COG_cat_def      = map_chr(COG_cat_bak, ~ lookup_def(.x, cogCodes, "COG_code", "cCodeDef")),
+    KEGG_module_def  = map_chr(KEGG_Module, ~ lookup_def(.x, kModDef, "module", "kModDef")),
+    KEGG_path_def    = map_chr(KEGG_Pathway, ~ lookup_def(.x, kPathDef, "pathway", "kPathDef"))
+  ) %>%
+  left_join(operons, by = "locus_tag")
+```
+
+```{r clean-up-table}
+df_final <- df_final %>%
+  rename(KO = KEGG_bak, COG = COG_bak, COG_cat = COG_cat_bak) %>%
+  select(
+    locus_tag, operon, Start, Stop, Strand, Type, Gene, kGene, Product,
+    COG, COG_def, COG_cat, COG_cat_def, KO, KO_def,
+    RefSeq_bak, UniRef100_bak, UniRef90_bak, UniRef50_bak, GO_bak, SO_bak, EC_bak, Other_bak,
+    EC_egg, KEGG_Pathway, KEGG_path_def, KEGG_Module, KEGG_module_def,
+    KEGG_Reaction, KEGG_rclass, BRITE, KEGG_TC, CAZy, BiGG_Reaction, PFAMs
+  )
+
+write_tsv(df_final, "/mnt/work-drive/kira/peri-final-updated/peri-anno-definitions-3.tsv")
+```
+
+```{r summarize-output}
+annotation_summary <- df_final %>%
+  summarise(
+    Total_Loci = n(),
+    With_Gene_Name = sum(!is.na(Gene)),
+    With_KO = sum(!is.na(KO)),
+    With_COG = sum(!is.na(COG)),
+    With_EC = sum(!is.na(EC_bak) | !is.na(EC_egg)),
+    With_GO = sum(!is.na(GO_bak)),
+    With_Operon = sum(!is.na(operon))
+  ) %>%
+  # Convert to long format for easier reading
+  pivot_longer(everything(), names_to = "Metric", values_to = "Count") %>%
+  mutate(Percentage = round((Count / dplyr::first(Count)) * 100, 2))
+
+annotation_summary
+```
+
+```{r graph-coverage}
+ggplot(annotation_summary[-1, ], aes(x = reorder(Metric, Count), y = Count)) +
+  geom_col() +
+  coord_flip() +
+  theme_minimal() +
+  labs(title = "Annotation Coverage per Database", x = "Category", y = "Number of Loci")
+```
